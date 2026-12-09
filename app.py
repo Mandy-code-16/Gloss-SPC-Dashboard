@@ -157,17 +157,15 @@ def registry_kpi(frame, lab_dates, registry, source, target, batch_col, paint_co
         part = frame[frame[paint_col].astype(str).str.strip().str.upper() == entry.Color_code].copy()
         part['Batch_Date'] = part[batch_col].map(lab_dates)
         part['Batch_Date'] = pd.to_datetime(part['Batch_Date']).fillna(part.groupby(batch_col)[date_col].transform('min'))
-        batches = part.groupby(batch_col, as_index=False).agg(Batch_Date=('Batch_Date','min')).sort_values(['Batch_Date',batch_col])
+        batches = part.groupby(batch_col, as_index=False).agg(Batch_Date=('Batch_Date','min'), First_Production_Date=(date_col,'min')).sort_values(['Batch_Date','First_Production_Date',batch_col])
         pairs = part[np.isfinite(part[lab_col]) & np.isfinite(part['LINE_Gloss'])]
         values = pairs.groupby(batch_col, as_index=False).agg(LAB=(lab_col,'mean'),LINE=('LINE_Gloss','mean'))
         audit = batches.merge(values,on=batch_col,how='left')
         audit['Period'] = np.where(audit.Batch_Date < entry.Control_Date,'Before','After')
-        after = audit.index[audit.Period.eq('After')]
-        if len(after): audit.loc[after[0],'Period'] = 'Excluded start batch'
         lcl,ucl = getattr(entry,source+'_LCL'),getattr(entry,source+'_UCL')
         valid = audit[['LAB','LINE']].notna().all(axis=1)
-        ooc = (audit[source] < lcl-1e-9) | (audit[source] > ucl+1e-9)
-        audit['Result'] = np.select([audit.Period.eq('Excluded start batch'),~valid,ooc],['Excluded','Missing pair','OOC'],default='In control')
+        ooc = (audit[source] < lcl) | (audit[source] > ucl)
+        audit['Result'] = np.select([~valid,ooc],['Missing pair','OOC'],default='In control')
         audit['Color_code']=entry.Color_code; audit['LCL']=lcl; audit['UCL']=ucl
         row={'Color_code':entry.Color_code,'Control_Date':entry.Control_Date.date(),'LCL':lcl,'UCL':ucl}
         for period in ['Before','After']:
@@ -191,12 +189,22 @@ def show_registry_kpi(frame, lab_raw, registry, batch_col, paint_col, date_col, 
         dates=d.groupby('製造批號')['檢驗日期'].min().to_dict()
     target=st.number_input('OOC target (%) — LAB & LINE',0.,100.,5.,0.5,key='registry_target')
     st.metric('Registered codes' if manual_before is None else 'Selected codes', len(registry))
-    st.caption('Same Phase II limits for both periods. First eligible batch excluded. Paired LAB/LINE batch means; inspection date, fallback first production date.')
+    kpi_logic = ('KPI logic: All batches dated on or after Control Date are included in the post-control period. '
+                 'One paint batch is counted at most once per source (LAB or LINE). '
+                 'Value = LCL or UCL remains IN CONTROL; OOC only when Value < LCL or Value > UCL. '
+                 'Only configured LCL/UCL breaches are used; no 3-Sigma rules. '
+                 'Same Phase II limits for the main before/after comparison. Paired LAB/LINE batch means.')
+    start_note = ('Batch date = earliest inspection date (fallback: first production date). '
+                  'Before: batch date < Control Date; After: batch date >= Control Date. No start-batch exclusion.')
+    st.caption(kpi_logic)
+    st.caption(start_note)
     summaries, audits, rates_by_source, overview, actual_rows = {}, {}, {}, [], []
     report=docx.Document(); report.add_heading('光澤管制成效 KPI — LAB & LINE',0)
-    report.add_paragraph(f'OOC target ≤ {target:.2f}% | Same Phase II limits for both periods | First eligible batch excluded.')
+    report.add_paragraph(f'OOC target ≤ {target:.2f}%')
+    report.add_paragraph(kpi_logic)
+    report.add_paragraph(start_note)
     display_headers = {'Color_code':'Paint code', 'Control_Date':'Control date', 'Before N':'Batches before', 'After N':'Batches after', 'Before OOC (%)':'OOC before (%)', 'After OOC (%)':'OOC after (%)'}
-    report.add_paragraph('Batches before / after = valid paired paint batches in each period. No Data means no valid post-control batch after the start-batch exclusion.')
+    report.add_paragraph('Batches before / after = valid paired paint batches in each period. No Data means no valid post-control batch on or after Control Date.')
     panels=st.columns(2)
     for panel, source in zip(panels, ['LAB','LINE']):
         summary,audit=registry_kpi(frame,dates,registry,source,target,batch_col,paint_col,date_col,lab_col)
@@ -225,7 +233,7 @@ def show_registry_kpi(frame, lab_raw, registry, batch_col, paint_col, date_col, 
         if manual_before is not None:
             for period,limits in [('Before',manual_before[source]),('After',(summary.iloc[0].LCL,summary.iloc[0].UCL))]:
                 raw=audit[audit.Period.eq(period)]; values=raw.dropna(subset=['LAB','LINE'])[source]
-                k=int(((values<limits[0]-1e-9)|(values>limits[1]+1e-9)).sum()); count=len(values)
+                k=int(((values<limits[0])|(values>limits[1])).sum()); count=len(values)
                 actual_rows.append({'Source':source,'Period':period,'Raw batches':len(raw),'Valid batches':count,'Missing pairs':len(raw)-count,'OOC batches':k,'OOC rate (%)':100*k/count if count else np.nan,'Mean (GU)':values.mean(),'SD (GU)':values.std(),'LCL':limits[0],'UCL':limits[1]})
     st.markdown('#### Before / After — weighted OOC rate')
     if any(np.isfinite(r).all() for r in rates_by_source.values()):
@@ -322,6 +330,10 @@ if not df_raw.empty:
         
         df['LINE_Gloss'] = df[[line_north_col, line_south_col]].mean(axis=1)
         
+        # Preserve dated batch identities for KPI, even if both gloss values are missing.
+        kpi_frame = df.copy()
+        kpi_frame[date_col] = pd.to_datetime(kpi_frame[date_col], errors='coerce')
+        kpi_frame = kpi_frame.dropna(subset=[date_col])
         # 5. Final drop of invalid rows
         df = df.dropna(subset=[lab_gloss_col, 'LINE_Gloss'], how='all')
         df[date_col] = pd.to_datetime(df[date_col], errors='coerce')
@@ -338,7 +350,7 @@ if not df_raw.empty:
         if app_mode == "🎯 Task 4 - KPI Achievement Report" and not control_registry.empty:
             scope = st.radio("KPI scope", ["Overall KPI", "Individual KPI"], horizontal=True)
             if scope == "Overall KPI":
-                show_registry_kpi(df, df_lab_raw, control_registry, batch_col, paint_code_col, date_col, lab_gloss_col)
+                show_registry_kpi(kpi_frame, df_lab_raw, control_registry, batch_col, paint_code_col, date_col, lab_gloss_col)
                 st.stop()
         paint_codes = sorted(df[paint_code_col].dropna().unique())
         if not paint_codes: st.warning("No valid paint codes."); st.stop()
@@ -2061,7 +2073,7 @@ if not df_raw.empty:
             elif app_mode == "🎯 Task 4 - KPI Achievement Report":
                 if auto_control:
                     st.subheader(f"🎯 Individual Gloss KPI — {selected_paint}")
-                    show_registry_kpi(df_filtered, df_lab_raw, registered, batch_col, paint_code_col, date_col, lab_gloss_col)
+                    show_registry_kpi(kpi_frame[kpi_frame[paint_code_col] == selected_paint], df_lab_raw, registered, batch_col, paint_code_col, date_col, lab_gloss_col)
                     st.stop()
                 st.subheader(f"🎯 Gloss KPI Achievement Report — {selected_paint}")
                 st.caption("管制成效評估 | Đánh giá hiệu quả kiểm soát")
@@ -2079,7 +2091,7 @@ if not df_raw.empty:
                         st.error("Invalid control limits: LCL must be less than UCL.")
                     else:
                         manual_registry=pd.DataFrame([{'Color_code':str(selected_paint).strip().upper(),'Control_Date':cutoff_date,'LAB_LCL':lab_after_lcl,'LAB_UCL':lab_after_ucl,'LINE_LCL':line_after_lcl,'LINE_UCL':line_after_ucl}])
-                        show_registry_kpi(df_filtered,df_lab_raw,manual_registry,batch_col,paint_code_col,date_col,lab_gloss_col,manual_before=before_limits)
+                        show_registry_kpi(kpi_frame[kpi_frame[paint_code_col] == selected_paint],df_lab_raw,manual_registry,batch_col,paint_code_col,date_col,lab_gloss_col,manual_before=before_limits)
 
             # =========================================================
             # DATA TABLE SUMMARY (Always visible)
