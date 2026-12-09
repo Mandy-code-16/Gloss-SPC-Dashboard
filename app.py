@@ -69,7 +69,7 @@ with upload_col2:
 
 with upload_col3:
     control_upload = st.file_uploader("3️⃣ Gloss Control Limit (optional)", type=["xlsx", "xls", "csv"], key="gloss_control_upload")
-    st.download_button("Download control limit template (CSV)", b"Color_code,Control_Date,LAB_LCL,LAB_UCL,LINE_LCL,LINE_UCL\n", "Gloss_Control_Limit_Template.csv", "text/csv")
+    st.download_button("Download control limit template (CSV)", b"Color_code,Control Date,Gloss Lab LCL,Gloss Lab UCL,Gloss Line LCL,Gloss Line UCL\n", "Gloss_Control_Limit_Template.csv", "text/csv")
 
 @st.cache_data(show_spinner=False)
 def read_uploaded_dataset(file_name, file_bytes):
@@ -113,11 +113,25 @@ st.success(
 )
 
 CONTROL_COLUMNS = ["Color_code", "Control_Date", "LAB_LCL", "LAB_UCL", "LINE_LCL", "LINE_UCL"]
+def normalize_gloss_control_headers(frame):
+    aliases = {
+        "colorcode": "Color_code",
+        "controldate": "Control_Date",
+        "lablcl": "LAB_LCL", "glosslablcl": "LAB_LCL",
+        "labucl": "LAB_UCL", "glosslabucl": "LAB_UCL",
+        "linelcl": "LINE_LCL", "glosslinelcl": "LINE_LCL",
+        "lineucl": "LINE_UCL", "glosslineucl": "LINE_UCL",
+    }
+    result = frame.copy()
+    result.columns = [aliases.get(''.join(c for c in str(col).casefold() if c.isalnum()), str(col).strip()) for col in result.columns]
+    return result
+
+
 control_registry = pd.DataFrame(columns=CONTROL_COLUMNS)
 if control_upload is not None:
     try:
         registry = read_uploaded_dataset(control_upload.name, control_upload.getvalue()).copy()
-        registry.columns = registry.columns.astype(str).str.strip()
+        registry = normalize_gloss_control_headers(registry)
         missing = set(CONTROL_COLUMNS) - set(registry.columns)
         if missing or registry.columns.duplicated().any():
             raise ValueError(f"Missing or duplicate headers: {sorted(missing)}")
