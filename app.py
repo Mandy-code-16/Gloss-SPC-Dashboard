@@ -180,7 +180,7 @@ def registry_kpi(frame, lab_dates, registry, source, target, batch_col, paint_co
     return pd.DataFrame(rows), pd.concat(audits,ignore_index=True) if audits else pd.DataFrame()
 
 
-def show_registry_kpi(frame, lab_raw, registry, batch_col, paint_col, date_col, lab_col):
+def show_registry_kpi(frame, lab_raw, registry, batch_col, paint_col, date_col, lab_col, manual_before=None):
     if batch_col != 'TOPPAINT_BATCH_NO':
         st.warning('Actual paint batch numbers required for automatic KPI.'); return
     dates = {}
@@ -189,35 +189,75 @@ def show_registry_kpi(frame, lab_raw, registry, batch_col, paint_col, date_col, 
         d['製造批號']=d['製造批號'].astype(str).str.strip()
         d['檢驗日期']=pd.to_datetime(d['檢驗日期'],errors='coerce')
         dates=d.groupby('製造批號')['檢驗日期'].min().to_dict()
-    a,b=st.columns(2)
-    source=a.radio('KPI source',['LINE','LAB'],horizontal=True,key='registry_source')
-    target=b.number_input('OOC target (%)',0.,100.,5.,0.5,key='registry_target')
-    summary,audit=registry_kpi(frame,dates,registry,source,target,batch_col,paint_col,date_col,lab_col)
-    n=len(summary); achieved=int(summary.KPI.eq('Achieved').sum()); evaluated=int(summary['After N'].gt(0).sum())
-    a,b,c,d=st.columns(4)
-    a.metric('Registered codes',n); b.metric('Achieved',achieved); c.metric('Not achieved',evaluated-achieved); d.metric('No data',n-evaluated)
-    st.metric('KPI achievement among evaluated codes',f'{100*achieved/evaluated:.2f}%' if evaluated else 'N/A')
-    # Only comparable codes contribute to before/after aggregate.
-    comparable=summary[(summary['Before N']>0)&(summary['After N']>0)]
-    st.caption(f'Comparison: {len(comparable)} codes with valid data in both periods; same registered limits in both periods. First eligible batch excluded. Batch inspection date, fallback first production date.')
-    if not comparable.empty:
-        rates=[100*comparable[p+' OOC'].sum()/comparable[p+' N'].sum() for p in ['Before','After']]
-        fig,ax=plt.subplots(figsize=(8,4)); bars=ax.bar(['Before','After'],rates,color=['#64748b','#0070c0'],width=.45)
-        ax.bar_label(bars,fmt='%.2f%%',padding=3); ax.axhline(target,color='red',linestyle='--',label='KPI target'); ax.set_ylim(0,110); ax.set_ylabel('OOC rate (%)'); ax.legend(); fig.tight_layout(); st.pyplot(fig); plt.close(fig)
-        st.metric('Weighted OOC change',f'{rates[1]-rates[0]:+.2f} pp')
-    st.dataframe(summary.style.format(precision=2,na_rep='—'),hide_index=True,use_container_width=True)
-    st.caption('Small samples (<10 batches) require cautious interpretation. OOC is not a customer defect rate.')
-    st.download_button('Download overall KPI CSV',summary.to_csv(index=False).encode('utf-8-sig'),'Gloss_Overall_KPI.csv','text/csv')
-    st.download_button('Download overall batch audit CSV',audit.to_csv(index=False).encode('utf-8-sig'),'Gloss_Overall_Audit.csv','text/csv')
-    report=docx.Document(); report.add_heading('光澤整體管制成效 KPI',0); report.add_paragraph(f'{source} | OOC target ≤ {target:.2f}% | Achieved {achieved}/{evaluated} | No data {n-evaluated}')
-    report.add_paragraph('Same registered limits for both periods. First eligible batch excluded.')
-    cols=['Color_code','Control_Date','Before N','Before OOC (%)','After N','After OOC (%)','KPI']
-    table=report.add_table(rows=1,cols=len(cols)); table.style='Table Grid'
-    for cell,col in zip(table.rows[0].cells,cols): cell.text=col
-    for _,r in summary.iterrows():
-        for cell,col in zip(table.add_row().cells,cols):
-            v=r[col]; cell.text='—' if pd.isna(v) else f'{v:.2f}' if isinstance(v,(float,np.floating)) else str(v)
-    buf=io.BytesIO(); report.save(buf); st.download_button('Download overall Word report',buf.getvalue(),'Gloss_Overall_KPI.docx','application/vnd.openxmlformats-officedocument.wordprocessingml.document')
+    target=st.number_input('OOC target (%) — LAB & LINE',0.,100.,5.,0.5,key='registry_target')
+    st.metric('Registered codes' if manual_before is None else 'Selected codes', len(registry))
+    st.caption('Same Phase II limits for both periods. First eligible batch excluded. Paired LAB/LINE batch means; inspection date, fallback first production date.')
+    summaries, audits, rates_by_source, overview, actual_rows = {}, {}, {}, [], []
+    report=docx.Document(); report.add_heading('光澤管制成效 KPI — LAB & LINE',0)
+    report.add_paragraph(f'OOC target ≤ {target:.2f}% | Same Phase II limits for both periods | First eligible batch excluded.')
+    panels=st.columns(2)
+    for panel, source in zip(panels, ['LAB','LINE']):
+        summary,audit=registry_kpi(frame,dates,registry,source,target,batch_col,paint_col,date_col,lab_col)
+        summaries[source]=summary; audits[source]=audit
+        n=len(summary); achieved=int(summary.KPI.eq('Achieved').sum()); evaluated=int(summary['After N'].gt(0).sum())
+        comparable=summary[(summary['Before N']>0)&(summary['After N']>0)]
+        rates=[100*comparable[p+' OOC'].sum()/comparable[p+' N'].sum() for p in ['Before','After']] if not comparable.empty else [np.nan,np.nan]
+        rates_by_source[source]=rates
+        achievement=100*achieved/evaluated if evaluated else np.nan
+        overview.append({'Source':source,'Registered codes':n,'Evaluated':evaluated,'Achieved':achieved,'Not achieved':evaluated-achieved,'No data':n-evaluated,'Achievement (%)':achievement,'Comparable codes':len(comparable),'Before OOC (%)':rates[0],'After OOC (%)':rates[1],'Change (pp)':rates[1]-rates[0],'Target (%)':target})
+        with panel:
+            st.subheader(f'{source} KPI')
+            c1,c2,c3=st.columns(3)
+            c1.metric('Achieved',achieved); c2.metric('Not achieved',evaluated-achieved); c3.metric('No data',n-evaluated)
+            st.metric('Achievement among evaluated codes',f'{achievement:.2f}%' if evaluated else 'N/A')
+            st.caption(f'Evaluated: {evaluated}/{n} codes | Comparable: {len(comparable)}')
+        report.add_heading(f'{source} KPI',level=1)
+        report.add_paragraph(f'Achieved {achieved}/{evaluated} evaluated codes | Not achieved {evaluated-achieved} | No data {n-evaluated} | Achievement: {achievement:.2f}%' if evaluated else f'No evaluable codes | No data {n}')
+        report.add_paragraph(f'Weighted OOC: {rates[0]:.2f}% → {rates[1]:.2f}% | Change: {rates[1]-rates[0]:+.2f} pp' if len(comparable) else 'No comparable before/after data.')
+        cols=['Color_code','Control_Date','Before N','Before OOC (%)','After N','After OOC (%)','KPI']
+        table=report.add_table(rows=1,cols=len(cols)); table.style='Table Grid'
+        for cell,col in zip(table.rows[0].cells,cols): cell.text=col
+        for _,r in summary.iterrows():
+            for cell,col in zip(table.add_row().cells,cols):
+                v=r[col]; cell.text='—' if pd.isna(v) else f'{v:.2f}' if isinstance(v,(float,np.floating)) else str(v)
+        if manual_before is not None:
+            for period,limits in [('Before',manual_before[source]),('After',(summary.iloc[0].LCL,summary.iloc[0].UCL))]:
+                raw=audit[audit.Period.eq(period)]; values=raw.dropna(subset=['LAB','LINE'])[source]
+                k=int(((values<limits[0]-1e-9)|(values>limits[1]+1e-9)).sum()); count=len(values)
+                actual_rows.append({'Source':source,'Period':period,'Raw batches':len(raw),'Valid batches':count,'Missing pairs':len(raw)-count,'OOC batches':k,'OOC rate (%)':100*k/count if count else np.nan,'Mean (GU)':values.mean(),'SD (GU)':values.std(),'LCL':limits[0],'UCL':limits[1]})
+    st.markdown('#### Before / After — weighted OOC rate')
+    if any(np.isfinite(r).all() for r in rates_by_source.values()):
+        fig,ax=plt.subplots(figsize=(10,4)); x=np.arange(2)
+        for i,(source,color) in enumerate([('LAB','#0070c0'),('LINE','#e69f00')]):
+            rates=rates_by_source[source]
+            if np.isfinite(rates).all():
+                bars=ax.bar(x+(i-.5)*.32,rates,width=.30,color=color,label=source); ax.bar_label(bars,fmt='%.2f%%',padding=3)
+        ax.set_xticks(x); ax.set_xticklabels(['Before','After']); ax.axhline(target,color='red',linestyle='--',label='KPI target'); ax.set_ylim(0,115); ax.set_ylabel('OOC rate (%)'); ax.legend(); fig.tight_layout(); st.pyplot(fig)
+        img=io.BytesIO(); fig.savefig(img,format='png',dpi=180,bbox_inches='tight'); img.seek(0); report.add_picture(img,width=Inches(6)); plt.close(fig)
+    else: st.info('No codes with valid data in both periods.')
+    overview_df=pd.DataFrame(overview)
+    st.dataframe(overview_df[['Source','Before OOC (%)','After OOC (%)','Change (pp)']].style.format(precision=2,na_rep='—'),hide_index=True,use_container_width=True)
+    keys=['Color_code','Control_Date','Before N','After N']
+    wide=summaries['LAB'][keys].copy()
+    for source in ['LAB','LINE']:
+        cols=['LCL','UCL','Before OOC','Before OOC (%)','After OOC','After OOC (%)','Change (pp)','KPI']
+        wide=wide.merge(summaries[source][['Color_code']+cols].rename(columns={c:f'{source} {c}' for c in cols}),on='Color_code',validate='one_to_one')
+    st.markdown('#### KPI by paint code — LAB & LINE')
+    display=['Color_code','Control_Date','Before N','After N','LAB Before OOC (%)','LAB After OOC (%)','LAB KPI','LINE Before OOC (%)','LINE After OOC (%)','LINE KPI']
+    st.dataframe(wide[display].style.format(precision=2,na_rep='—'),hide_index=True,use_container_width=True)
+    audit=audits['LAB'].rename(columns={'LCL':'LAB LCL','UCL':'LAB UCL','Result':'LAB Result'}).merge(audits['LINE'][['Color_code',batch_col,'LCL','UCL','Result']].rename(columns={'LCL':'LINE LCL','UCL':'LINE UCL','Result':'LINE Result'}),on=['Color_code',batch_col],validate='one_to_one')
+    with st.expander('Batch audit — LAB & LINE'):
+        st.dataframe(audit.style.format(precision=2,na_rep='—'),hide_index=True,use_container_width=True)
+    if actual_rows:
+        actual=pd.DataFrame(actual_rows); st.markdown('#### Actual Phase I / Phase II limits'); st.dataframe(actual.style.format(precision=2,na_rep='—'),hide_index=True,use_container_width=True)
+        report.add_heading('Actual Phase I / Phase II limits',level=1)
+        for r in actual_rows: report.add_paragraph(f"{r['Source']} | {r['Period']} | N={r['Valid batches']} | OOC={r['OOC rate (%)']:.2f}% | Mean={r['Mean (GU)']:.2f} | SD={r['SD (GU)']:.2f} | Limits={r['LCL']:.2f}–{r['UCL']:.2f}")
+        st.download_button('Download actual limits KPI CSV',actual.to_csv(index=False).encode('utf-8-sig'),'Gloss_KPI_Actual_Limits.csv','text/csv')
+    st.caption('Small samples (<10 batches) require cautious interpretation. OOC is not a customer defect rate. Weighted comparison includes only codes with both periods.')
+    st.download_button('Download KPI overview CSV — LAB & LINE',overview_df.to_csv(index=False).encode('utf-8-sig'),'Gloss_KPI_Overview_LAB_LINE.csv','text/csv')
+    st.download_button('Download KPI detail CSV — LAB & LINE',wide.to_csv(index=False).encode('utf-8-sig'),'Gloss_KPI_LAB_LINE.csv','text/csv')
+    st.download_button('Download batch audit CSV — LAB & LINE',audit.to_csv(index=False).encode('utf-8-sig'),'Gloss_Audit_LAB_LINE.csv','text/csv')
+    buf=io.BytesIO(); report.save(buf); st.download_button('Download Word report — LAB & LINE',buf.getvalue(),'Gloss_KPI_LAB_LINE.docx','application/vnd.openxmlformats-officedocument.wordprocessingml.document')
 
 if not df_raw.empty:
     # ---------------------------------------------------------
@@ -2009,94 +2049,16 @@ if not df_raw.empty:
                 elif batch_col != "TOPPAINT_BATCH_NO":
                     st.warning("Actual paint batch number is unavailable. KPI cannot use order numbers as paint batches.")
                 else:
-                    k1, k2, k3 = st.columns(3)
-                    source = k1.radio("Data Source", ["LINE", "LAB"], horizontal=True, key="gloss_kpi_source")
-                    target = k2.number_input("OOC Rate Target (%)", 0.0, 100.0, 5.0, 0.5, key="gloss_kpi_target")
-                    confirmed = k3.checkbox("Confirm actual cutoff & limits", key=f"gloss_kpi_confirm_{selected_paint}")
-                    before_lim, after_lim = ((line_before_lcl, line_before_ucl), (line_after_lcl, line_after_ucl)) if source == "LINE" else ((lab_before_lcl, lab_before_ucl), (lab_after_lcl, lab_after_ucl))
+                    confirmed = st.checkbox("Confirm actual cutoff & limits", key=f"gloss_kpi_confirm_{selected_paint}")
+                    before_limits={'LAB':(lab_before_lcl,lab_before_ucl),'LINE':(line_before_lcl,line_before_ucl)}
+                    after_limits={'LAB':(lab_after_lcl,lab_after_ucl),'LINE':(line_after_lcl,line_after_ucl)}
                     if not confirmed:
                         st.warning("Confirm that the date and limits are actual implemented values, not automatic defaults.")
-                    elif not all(np.isfinite(x) for x in (*before_lim, *after_lim)) or before_lim[0] >= before_lim[1] or after_lim[0] >= after_lim[1]:
+                    elif not all(np.isfinite(lim).all() and lim[0]<lim[1] for lim in [*before_limits.values(),*after_limits.values()]):
                         st.error("Invalid control limits: LCL must be less than UCL.")
                     else:
-                        # Determine boundary using all batches, before dropping missing pairs.
-                        all_batches = df_filtered.groupby(batch_col, as_index=False).agg(Batch_Date=('Batch_Input_Date', 'min'))
-                        all_batches = all_batches.sort_values(['Batch_Date', batch_col]).reset_index(drop=True)
-                        eligible = all_batches[all_batches['Batch_Date'] >= cutoff_date]
-                        boundary = eligible.iloc[0][batch_col] if not eligible.empty else None
-                        # Consistent with color KPI: start batch excluded, only later batches evaluated.
-                        pre_ids = set(all_batches.loc[all_batches['Batch_Date'] < cutoff_date, batch_col])
-                        post_ids = set(eligible.iloc[1:][batch_col])
-                        pairs = df_filtered.dropna(subset=[lab_gloss_col, 'LINE_Gloss']).copy()
-                        pairs = pairs[np.isfinite(pairs[lab_gloss_col]) & np.isfinite(pairs['LINE_Gloss'])]
-                        # Match existing Gloss batch chart aggregation (paired record means).
-                        batch_values = pairs.groupby(batch_col, as_index=False).agg(LAB=(lab_gloss_col, 'mean'), LINE=('LINE_Gloss', 'mean'))
-                        audit = all_batches.merge(batch_values, on=batch_col, how='left')
-                        audit['Period'] = np.where(audit[batch_col].isin(pre_ids), 'Before', np.where(audit[batch_col].isin(post_ids), 'After', 'Excluded start batch'))
-                        st.caption(f"Cutoff: {cutoff_date:%Y-%m-%d} | Excluded start batch: {boundary or 'N/A'} | Unit: batch mean (GU). Batch date = inspection date, or first production date when missing. Same-date batches ordered by batch number.")
-                        def gloss_kpi_stats(ids, limits):
-                            raw = audit[audit[batch_col].isin(ids)]
-                            valid = raw.dropna(subset=['LAB', 'LINE'])
-                            values = valid[source]
-                            ooc = (values < limits[0] - 1e-9) | (values > limits[1] + 1e-9)
-                            n = len(values)
-                            return {'Raw batches': len(raw), 'Valid batches': n, 'Missing pairs': len(raw)-n, 'OOC batches': int(ooc.sum()), 'OOC rate (%)': 100*ooc.sum()/n if n else np.nan, 'Mean (GU)': values.mean(), 'SD (GU)': values.std(ddof=1), 'LCL': limits[0], 'UCL': limits[1]}
-                        pre = gloss_kpi_stats(pre_ids, before_lim)
-                        post = gloss_kpi_stats(post_ids, after_lim)
-                        pre_fixed = gloss_kpi_stats(pre_ids, after_lim)
-                        rate = post['OOC rate (%)']
-                        diff = rate - pre_fixed['OOC rate (%)']
-                        status = 'No Data' if pd.isna(rate) else ('Achieved' if rate <= target else 'Not Achieved')
-                        a,b,c,d = st.columns(4)
-                        a.metric('Post-control valid batches', post['Valid batches'])
-                        b.metric('OOC batches', post['OOC batches'])
-                        c.metric('Post-control OOC rate', f'{rate:.2f}%' if pd.notna(rate) else 'N/A', delta=f'{diff:+.2f} pp' if pd.notna(diff) else None, delta_color='inverse')
-                        d.metric('KPI status', status)
-                        if status == 'Achieved': st.success(f'KPI achieved: OOC ≤ {target:.2f}% (observed sample).')
-                        elif status == 'Not Achieved': st.error(f'KPI not achieved: OOC > {target:.2f}%.')
-                        else: st.warning('No valid post-control batches; KPI cannot be evaluated.')
-                        if pre['Valid batches'] < 10 or post['Valid batches'] < 10:
-                            st.warning('Small sample (<10 batches in either period): interpret improvement cautiously.')
-                        summary = pd.DataFrame([{'Period':'Before', **pre}, {'Period':'After', **post}])
-                        st.markdown('#### 1. Before / After — Actual control limits')
-                        st.dataframe(summary.style.format(precision=2, na_rep='—'), hide_index=True, use_container_width=True)
-                        st.markdown('#### 2. Improvement — Same Phase II limits')
-                        st.caption('Apply the same post-control limits to both periods to avoid confusing a limit change with process improvement.')
-                        fixed = pd.DataFrame([{'Period':'Before', **pre_fixed}, {'Period':'After', **post}])
-                        if pd.notna(diff):
-                            fig, ax = plt.subplots(figsize=(8, 4))
-                            bars = ax.bar(['Before','After'], fixed['OOC rate (%)'], color=['#64748b','#0070c0'], width=.45)
-                            ax.bar_label(bars, fmt='%.2f%%', padding=4)
-                            ax.axhline(target, color='#c00000', linestyle='--', label=f'KPI target {target:.2f}%')
-                            ax.set_ylabel('OOC rate (%)'); ax.set_ylim(0, 110); ax.legend(); fig.tight_layout()
-                            st.pyplot(fig); plt.close(fig)
-                            st.write(f"OOC change: {diff:+.2f} percentage points. " + ('Observed OOC decreased.' if diff < 0 else 'Observed OOC increased.' if diff > 0 else 'Observed OOC unchanged.'))
-                        else: st.info('Both periods need valid paired data for comparison.')
-                        st.caption('SD uses sample standard deviation (n−1). OOC is not a customer defect rate; no Cpk is calculated from control limits.')
-                        audit['LCL'] = np.where(audit['Period']=='Before', before_lim[0], after_lim[0])
-                        audit['UCL'] = np.where(audit['Period']=='Before', before_lim[1], after_lim[1])
-                        audit['Result'] = np.select([audit['Period'].eq('Excluded start batch'), audit[source].isna(), audit[source] < audit['LCL']-1e-9, audit[source] > audit['UCL']+1e-9], ['Excluded','Missing pair','Below LCL','Above UCL'], default='In control')
-                        st.markdown('#### 3. Post-control OOC audit')
-                        triggers = audit[(audit['Period']=='After') & audit['Result'].isin(['Below LCL','Above UCL'])]
-                        if not triggers.empty: st.dataframe(triggers.style.format(precision=2, na_rep='—'), hide_index=True, use_container_width=True)
-                        elif pd.notna(rate): st.success('No post-control OOC batches.')
-                        with st.expander('All batches / excluded and missing data'):
-                            st.dataframe(audit.style.format(precision=2, na_rep='—'), hide_index=True, use_container_width=True)
-                        st.download_button('Download KPI CSV', summary.to_csv(index=False).encode('utf-8-sig'), f'Gloss_KPI_{selected_paint}_{source}.csv', 'text/csv')
-                        st.download_button('Download batch audit CSV', audit.to_csv(index=False).encode('utf-8-sig'), f'Gloss_KPI_Audit_{selected_paint}_{source}.csv', 'text/csv')
-                        report = docx.Document()
-                        report.add_heading('光澤管制成效 KPI 評估', 0)
-                        report.add_paragraph(f'色號: {selected_paint} | {source} | 管制日期: {cutoff_date:%Y-%m-%d} | 起始批號（不計入）: {boundary}')
-                        report.add_paragraph(f'KPI ≤ {target:.2f}% | {status} | OOC: {rate:.2f}% | 有效批數: {post["Valid batches"]}')
-                        report.add_paragraph(f'相同 Phase II 界限下 OOC 變化: {diff:+.2f} percentage points (N/A if nan).')
-                        table = report.add_table(rows=1, cols=3); table.style = 'Table Grid'
-                        for cell, val in zip(table.rows[0].cells, ['指標 / Metric','Before','After']): cell.text = val
-                        for key in pre:
-                            cells = table.add_row().cells; cells[0].text = key
-                            for cell, val in zip(cells[1:], [pre[key], post[key]]): cell.text = '—' if pd.isna(val) else f'{val:.2f}' if isinstance(val, (float, np.floating)) else str(val)
-                        report.add_paragraph('僅評估有效 LAB/LINE 配對批次；等於管制界限不算 OOC。OOC 非客戶規格不良率。')
-                        buf = io.BytesIO(); report.save(buf)
-                        st.download_button('Download KPI Word Report', buf.getvalue(), f'Gloss_KPI_{selected_paint}_{source}.docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document')
+                        manual_registry=pd.DataFrame([{'Color_code':str(selected_paint).strip().upper(),'Control_Date':cutoff_date,'LAB_LCL':lab_after_lcl,'LAB_UCL':lab_after_ucl,'LINE_LCL':line_after_lcl,'LINE_UCL':line_after_ucl}])
+                        show_registry_kpi(df_filtered,df_lab_raw,manual_registry,batch_col,paint_code_col,date_col,lab_gloss_col,manual_before=before_limits)
 
             # =========================================================
             # DATA TABLE SUMMARY (Always visible)
