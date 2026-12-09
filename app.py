@@ -195,6 +195,8 @@ def show_registry_kpi(frame, lab_raw, registry, batch_col, paint_col, date_col, 
     summaries, audits, rates_by_source, overview, actual_rows = {}, {}, {}, [], []
     report=docx.Document(); report.add_heading('光澤管制成效 KPI — LAB & LINE',0)
     report.add_paragraph(f'OOC target ≤ {target:.2f}% | Same Phase II limits for both periods | First eligible batch excluded.')
+    display_headers = {'Color_code':'Paint code', 'Control_Date':'Control date', 'Before N':'Batches before', 'After N':'Batches after', 'Before OOC (%)':'OOC before (%)', 'After OOC (%)':'OOC after (%)'}
+    report.add_paragraph('Batches before / after = valid paired paint batches in each period. No Data means no valid post-control batch after the start-batch exclusion.')
     panels=st.columns(2)
     for panel, source in zip(panels, ['LAB','LINE']):
         summary,audit=registry_kpi(frame,dates,registry,source,target,batch_col,paint_col,date_col,lab_col)
@@ -213,10 +215,10 @@ def show_registry_kpi(frame, lab_raw, registry, batch_col, paint_col, date_col, 
             st.caption(f'Evaluated: {evaluated}/{n} codes | Comparable: {len(comparable)}')
         report.add_heading(f'{source} KPI',level=1)
         report.add_paragraph(f'Achieved {achieved}/{evaluated} evaluated codes | Not achieved {evaluated-achieved} | No data {n-evaluated} | Achievement: {achievement:.2f}%' if evaluated else f'No evaluable codes | No data {n}')
-        report.add_paragraph(f'Weighted OOC: {rates[0]:.2f}% → {rates[1]:.2f}% | Change: {rates[1]-rates[0]:+.2f} pp' if len(comparable) else 'No comparable before/after data.')
+        report.add_paragraph(f'Overall OOC (weighted by batch count): {rates[0]:.2f}% → {rates[1]:.2f}% | Change: {rates[1]-rates[0]:+.2f} pp' if len(comparable) else 'No comparable before/after data.')
         cols=['Color_code','Control_Date','Before N','Before OOC (%)','After N','After OOC (%)','KPI']
         table=report.add_table(rows=1,cols=len(cols)); table.style='Table Grid'
-        for cell,col in zip(table.rows[0].cells,cols): cell.text=col
+        for cell,col in zip(table.rows[0].cells,cols): cell.text=display_headers.get(col,col)
         for _,r in summary.iterrows():
             for cell,col in zip(table.add_row().cells,cols):
                 v=r[col]; cell.text='—' if pd.isna(v) else f'{v:.2f}' if isinstance(v,(float,np.floating)) else str(v)
@@ -227,13 +229,36 @@ def show_registry_kpi(frame, lab_raw, registry, batch_col, paint_col, date_col, 
                 actual_rows.append({'Source':source,'Period':period,'Raw batches':len(raw),'Valid batches':count,'Missing pairs':len(raw)-count,'OOC batches':k,'OOC rate (%)':100*k/count if count else np.nan,'Mean (GU)':values.mean(),'SD (GU)':values.std(),'LCL':limits[0],'UCL':limits[1]})
     st.markdown('#### Before / After — weighted OOC rate')
     if any(np.isfinite(r).all() for r in rates_by_source.values()):
-        fig,ax=plt.subplots(figsize=(10,4)); x=np.arange(2)
+        from matplotlib.ticker import PercentFormatter, MaxNLocator
+        fig,ax=plt.subplots(figsize=(9,4.8)); x=np.arange(2)
+        fig.patch.set_facecolor('white'); ax.set_facecolor('white')
+        peak=max([target]+[float(v) for r in rates_by_source.values() for v in r if np.isfinite(v)])
+        top=max(12,peak*1.25+3)
+        # Place labels wholly above the target when their normal position would
+        # intersect it. This also works for zero-height bars and target=0.
+        clearance=top*0.065
+        ax.axhline(target,color='#b91c1c',linestyle=(0,(5,4)),linewidth=1.5,label=f'KPI target: {target:.2f}%',zorder=4)
         for i,(source,color) in enumerate([('LAB','#0070c0'),('LINE','#e69f00')]):
             rates=rates_by_source[source]
             if np.isfinite(rates).all():
-                bars=ax.bar(x+(i-.5)*.32,rates,width=.30,color=color,label=source); ax.bar_label(bars,fmt='%.2f%%',padding=3)
-        ax.set_xticks(x); ax.set_xticklabels(['Before','After']); ax.axhline(target,color='red',linestyle='--',label='KPI target'); ax.set_ylim(0,115); ax.set_ylabel('OOC rate (%)'); ax.legend(); fig.tight_layout(); st.pyplot(fig)
-        img=io.BytesIO(); fig.savefig(img,format='png',dpi=180,bbox_inches='tight'); img.seek(0); report.add_picture(img,width=Inches(6)); plt.close(fig)
+                bars=ax.bar(x+(i-.5)*.38,rates,width=.32,color=color,label=source,zorder=3)
+                for bar,value in zip(bars,rates):
+                    cx=bar.get_x()+bar.get_width()/2
+                    y=value+clearance*.35
+                    if y <= target+clearance*.35 and y+clearance >= target:
+                        y=target+clearance*.55
+                    ax.text(cx,y,f'{value:.2f}%',ha='center',va='bottom',fontsize=11,fontweight='bold',color='#263547',zorder=6)
+        ax.set_xticks(x); ax.set_xticklabels(['Before control','After control'],fontsize=12)
+        ax.set_ylim(0,top); ax.set_xlim(-.65,1.65); ax.set_ylabel('OOC rate (%)',fontsize=11)
+        ax.yaxis.set_major_locator(MaxNLocator(nbins=6)); ax.yaxis.set_major_formatter(PercentFormatter(100,decimals=0))
+        ax.grid(axis='y',color='#dce3eb',linewidth=.8,zorder=0); ax.set_axisbelow(True)
+        for side in ['top','right','left']: ax.spines[side].set_visible(False)
+        ax.spines['bottom'].set_color('#aab4bf'); ax.tick_params(axis='both',length=0,pad=7)
+        handles,labels=ax.get_legend_handles_labels(); order=[i for i,l in enumerate(labels) if not l.startswith('KPI')]+[i for i,l in enumerate(labels) if l.startswith('KPI')]
+        ax.legend([handles[i] for i in order],[labels[i] for i in order],loc='lower center',bbox_to_anchor=(.5,1.01),ncol=3,frameon=False,fontsize=10)
+        fig.tight_layout(); st.pyplot(fig)
+        report.add_heading('Before / after control — LAB & LINE',level=1)
+        img=io.BytesIO(); fig.savefig(img,format='png',dpi=300,bbox_inches='tight',facecolor='white'); img.seek(0); report.add_picture(img,width=Inches(6)); plt.close(fig)
     else: st.info('No codes with valid data in both periods.')
     overview_df=pd.DataFrame(overview)
     st.dataframe(overview_df[['Source','Before OOC (%)','After OOC (%)','Change (pp)']].style.format(precision=2,na_rep='—'),hide_index=True,use_container_width=True)
@@ -244,19 +269,15 @@ def show_registry_kpi(frame, lab_raw, registry, batch_col, paint_col, date_col, 
         wide=wide.merge(summaries[source][['Color_code']+cols].rename(columns={c:f'{source} {c}' for c in cols}),on='Color_code',validate='one_to_one')
     st.markdown('#### KPI by paint code — LAB & LINE')
     display=['Color_code','Control_Date','Before N','After N','LAB Before OOC (%)','LAB After OOC (%)','LAB KPI','LINE Before OOC (%)','LINE After OOC (%)','LINE KPI']
-    st.dataframe(wide[display].style.format(precision=2,na_rep='—'),hide_index=True,use_container_width=True)
+    st.dataframe(wide[display].rename(columns=display_headers).style.format(precision=2,na_rep='—'),hide_index=True,use_container_width=True)
     audit=audits['LAB'].rename(columns={'LCL':'LAB LCL','UCL':'LAB UCL','Result':'LAB Result'}).merge(audits['LINE'][['Color_code',batch_col,'LCL','UCL','Result']].rename(columns={'LCL':'LINE LCL','UCL':'LINE UCL','Result':'LINE Result'}),on=['Color_code',batch_col],validate='one_to_one')
     with st.expander('Batch audit — LAB & LINE'):
         st.dataframe(audit.style.format(precision=2,na_rep='—'),hide_index=True,use_container_width=True)
     if actual_rows:
         actual=pd.DataFrame(actual_rows); st.markdown('#### Actual Phase I / Phase II limits'); st.dataframe(actual.style.format(precision=2,na_rep='—'),hide_index=True,use_container_width=True)
         report.add_heading('Actual Phase I / Phase II limits',level=1)
-        for r in actual_rows: report.add_paragraph(f"{r['Source']} | {r['Period']} | N={r['Valid batches']} | OOC={r['OOC rate (%)']:.2f}% | Mean={r['Mean (GU)']:.2f} | SD={r['SD (GU)']:.2f} | Limits={r['LCL']:.2f}–{r['UCL']:.2f}")
-        st.download_button('Download actual limits KPI CSV',actual.to_csv(index=False).encode('utf-8-sig'),'Gloss_KPI_Actual_Limits.csv','text/csv')
+        for r in actual_rows: report.add_paragraph(f"{r['Source']} | {r['Period']} | Valid batches={r['Valid batches']} | OOC={r['OOC rate (%)']:.2f}% | Mean={r['Mean (GU)']:.2f} | SD={r['SD (GU)']:.2f} | Limits={r['LCL']:.2f}–{r['UCL']:.2f}")
     st.caption('Small samples (<10 batches) require cautious interpretation. OOC is not a customer defect rate. Weighted comparison includes only codes with both periods.')
-    st.download_button('Download KPI overview CSV — LAB & LINE',overview_df.to_csv(index=False).encode('utf-8-sig'),'Gloss_KPI_Overview_LAB_LINE.csv','text/csv')
-    st.download_button('Download KPI detail CSV — LAB & LINE',wide.to_csv(index=False).encode('utf-8-sig'),'Gloss_KPI_LAB_LINE.csv','text/csv')
-    st.download_button('Download batch audit CSV — LAB & LINE',audit.to_csv(index=False).encode('utf-8-sig'),'Gloss_Audit_LAB_LINE.csv','text/csv')
     buf=io.BytesIO(); report.save(buf); st.download_button('Download Word report — LAB & LINE',buf.getvalue(),'Gloss_KPI_LAB_LINE.docx','application/vnd.openxmlformats-officedocument.wordprocessingml.document')
 
 if not df_raw.empty:
