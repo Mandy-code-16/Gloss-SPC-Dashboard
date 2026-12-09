@@ -225,23 +225,49 @@ def show_registry_kpi(frame, lab_raw, registry, batch_col, paint_col, date_col, 
         a['Control date']=a.Color_code.map(summary.set_index('Color_code').Control_Date)
         traces.append(a[['Color_code',batch_col,'Batch_Date','First_Production_Date','Control date','Source','Gloss (GU)','LCL','UCL','Breach','Outside limit (GU)']])
     calc=pd.DataFrame(overview)
-    st.markdown('#### Post-control OOC rate — LAB & LINE')
-    if calc['Valid batches'].gt(0).any():
-        from matplotlib.ticker import PercentFormatter, MaxNLocator
-        fig,ax=plt.subplots(figsize=(8,4.5)); peak=max([target]+calc['OOC rate (%)'].dropna().tolist()); top=max(12,peak*1.25+3); clearance=top*.065
-        ax.axhline(target,color='#b91c1c',linestyle=(0,(5,4)),label=f'KPI target: {target:.2f}%')
-        for i,r in calc.iterrows():
-            v=r['OOC rate (%)']; color=['#0070c0','#e69f00'][i]
-            if pd.isna(v): ax.text(i,top*.4,'No Data',ha='center'); continue
-            ax.bar(i,v,width=.45,color=color,zorder=3)
-            y=v+clearance*.35
-            if y<=target+clearance*.35 and y+clearance>=target: y=target+clearance*.55
-            ax.text(i,y,f"{v:.2f}% ({r['OOC batches']}/{r['Valid batches']})",ha='center',va='bottom',fontweight='bold',fontsize=12)
-        ax.set_xticks([0,1]); ax.set_xticklabels(['LAB Input','LINE Output']); ax.set_xlim(-.7,1.7); ax.set_ylim(0,top)
-        ax.set_ylabel('OOC rate (%)'); ax.yaxis.set_major_locator(MaxNLocator(nbins=6)); ax.yaxis.set_major_formatter(PercentFormatter(100,decimals=0)); ax.grid(axis='y',alpha=.25); ax.set_axisbelow(True)
-        ax.legend(loc='lower center',bbox_to_anchor=(.5,1.01),frameon=False); fig.tight_layout(); st.pyplot(fig)
-        report.add_heading('Post-control OOC rate',level=1); img=io.BytesIO(); fig.savefig(img,format='png',dpi=300,bbox_inches='tight'); img.seek(0); report.add_picture(img,width=Inches(6)); plt.close(fig)
-    else: st.info('No valid post-control batches. KPI cannot be evaluated.')
+    st.markdown('#### Post-control OOC rate by paint code — LAB & LINE')
+    from matplotlib.ticker import PercentFormatter, MaxNLocator
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+    # Use each registered code, not the pooled OOC rate, as a chart category.
+    # Split large registries into readable panels (also used in the Word report).
+    codes = summaries['LAB']['Color_code'].tolist()
+    indexed = {source: summaries[source].set_index('Color_code') for source in ['LAB','LINE']}
+    colors = {'LAB':'#0070c0','LINE':'#e69f00'}
+    report.add_heading('Post-control OOC rate by paint code',level=1)
+    for offset in range(0,len(codes),6):
+        page_codes=codes[offset:offset+6]
+        peak=max([target]+[float(indexed[source].loc[code,'After OOC (%)']) for source in colors for code in page_codes if pd.notna(indexed[source].loc[code,'After OOC (%)'])])
+        top=max(12,peak*1.28+3)
+        fig,ax=plt.subplots(figsize=(max(7.5,len(page_codes)*1.8),4.4))
+        ax.set_ylim(0,top); ax.set_xlim(-.55,len(page_codes)-.45)
+        ax.axhline(target,color='#b91c1c',linestyle=(0,(5,4)),linewidth=1.5,zorder=2)
+        for i,code in enumerate(page_codes):
+            for source,dx in [('LAB',-.19),('LINE',.19)]:
+                r=indexed[source].loc[code]; v=r['After OOC (%)']; x=i+dx
+                n=int(r['After N']); k=int(r['After OOC'])
+                if not n or pd.isna(v):
+                    y=top*.32
+                    if abs(y-target)<top*.09: y=target+top*.10
+                    ax.text(x,y,'No\nData',ha='center',va='bottom',color='#777777',fontsize=9)
+                    continue
+                ax.bar(x,v,width=.32,color=colors[source],zorder=3)
+                if v==0: ax.plot(x,0,marker='o',markersize=4,color=colors[source],clip_on=False,zorder=4)
+                y=v+top*.025
+                if y<=target+top*.025 and y+top*.12>=target: y=target+top*.045
+                ax.text(x,y,f'{v:.2f}%\n({k}/{n})',ha='center',va='bottom',fontsize=9,fontweight='bold',color=colors[source],linespacing=1.05,zorder=5)
+        ax.set_xticks(range(len(page_codes))); ax.set_xticklabels(page_codes,fontsize=10)
+        ax.set_ylabel('OOC rate (%)'); ax.set_xlabel('Paint code')
+        ax.yaxis.set_major_locator(MaxNLocator(nbins=6)); ax.yaxis.set_major_formatter(PercentFormatter(100,decimals=0))
+        ax.grid(axis='y',alpha=.22); ax.set_axisbelow(True)
+        ax.spines[['top','right']].set_visible(False)
+        handles=[Patch(facecolor=colors[source],label=source) for source in colors]+[Line2D([0],[0],color='#b91c1c',linestyle=(0,(5,4)),label=f'KPI target: {target:.2f}%')]
+        ax.legend(handles=handles,loc='lower center',bbox_to_anchor=(.5,1.01),ncol=3,frameon=False)
+        fig.tight_layout(); st.pyplot(fig)
+        img=io.BytesIO(); fig.savefig(img,format='png',dpi=300,bbox_inches='tight'); img.seek(0); report.add_picture(img,width=Inches(6)); plt.close(fig)
+    note='Labels: OOC rate (OOC batches / valid post-control batches). No Data means no valid post-control batch; it is not 0%.'
+    st.caption(note); report.add_paragraph(note)
+    st.markdown('#### Overall post-control KPI summary')
     st.dataframe(calc.style.format(precision=2,na_rep='—'),hide_index=True,use_container_width=True); add_table(calc)
     wide=summaries['LAB'][['Color_code','Control_Date','Before N','After N']].copy()
     for source in ['LAB','LINE']:
