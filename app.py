@@ -45,11 +45,11 @@ st.title("📊 Gloss SPC Dashboard (LAB vs LINE)")
 
 st.markdown("### 📂 Upload Source Data")
 st.caption(
-    "Upload the two source files used by this dashboard. "
+    "Upload the two required source files and the optional Gloss Control Limit file. "
     "Supported formats: Excel (.xlsx/.xls) and CSV (.csv)."
 )
 
-upload_col1, upload_col2 = st.columns(2)
+upload_col1, upload_col2, upload_col3 = st.columns(3)
 
 with upload_col1:
     prod_upload = st.file_uploader(
@@ -66,6 +66,10 @@ with upload_col2:
         key="lab_upload",
         help="Expected source: 塗料檢驗報告.xlsx"
     )
+
+with upload_col3:
+    control_upload = st.file_uploader("3️⃣ Gloss Control Limit (optional)", type=["xlsx", "xls", "csv"], key="gloss_control_upload")
+    st.download_button("Download control limit template (CSV)", b"Color_code,Control_Date,LAB_LCL,LAB_UCL,LINE_LCL,LINE_UCL\n", "Gloss_Control_Limit_Template.csv", "text/csv")
 
 @st.cache_data(show_spinner=False)
 def read_uploaded_dataset(file_name, file_bytes):
@@ -108,6 +112,99 @@ st.success(
     f"塗料檢驗報告: {len(df_lab_raw):,} rows"
 )
 
+CONTROL_COLUMNS = ["Color_code", "Control_Date", "LAB_LCL", "LAB_UCL", "LINE_LCL", "LINE_UCL"]
+control_registry = pd.DataFrame(columns=CONTROL_COLUMNS)
+if control_upload is not None:
+    try:
+        registry = read_uploaded_dataset(control_upload.name, control_upload.getvalue()).copy()
+        registry.columns = registry.columns.astype(str).str.strip()
+        missing = set(CONTROL_COLUMNS) - set(registry.columns)
+        if missing or registry.columns.duplicated().any():
+            raise ValueError(f"Missing or duplicate headers: {sorted(missing)}")
+        registry = registry[CONTROL_COLUMNS].dropna(how="all").copy()
+        registry["Color_code"] = registry["Color_code"].astype("string").str.strip().str.upper()
+        registry["Control_Date"] = pd.to_datetime(registry["Control_Date"], errors="coerce").dt.normalize()
+        for c in CONTROL_COLUMNS[2:]:
+            registry[c] = pd.to_numeric(registry[c], errors="coerce")
+        invalid = (registry["Color_code"].isna() | registry["Color_code"].isin(["", "NAN", "NONE", "NULL"]) | registry["Control_Date"].isna() | ~np.isfinite(registry[CONTROL_COLUMNS[2:]]).all(axis=1) | (registry.LAB_LCL >= registry.LAB_UCL) | (registry.LINE_LCL >= registry.LINE_UCL) | registry["Color_code"].duplicated(keep=False))
+        if invalid.any():
+            st.error("Control registry contains invalid or duplicate rows. Correct the file; automatic KPI is disabled.")
+            st.dataframe(registry.loc[invalid], hide_index=True)
+        else:
+            control_registry = registry
+            st.success(f"Gloss registry: {len(control_registry)} controlled paint codes")
+    except Exception as e:
+        st.error(f"Cannot read Gloss Control Limit: {e}. Manual mode remains available.")
+
+
+def registry_kpi(frame, lab_dates, registry, source, target, batch_col, paint_col, date_col, lab_col):
+    rows, audits = [], []
+    for entry in registry.itertuples(index=False):
+        part = frame[frame[paint_col].astype(str).str.strip().str.upper() == entry.Color_code].copy()
+        part['Batch_Date'] = part[batch_col].map(lab_dates)
+        part['Batch_Date'] = pd.to_datetime(part['Batch_Date']).fillna(part.groupby(batch_col)[date_col].transform('min'))
+        batches = part.groupby(batch_col, as_index=False).agg(Batch_Date=('Batch_Date','min')).sort_values(['Batch_Date',batch_col])
+        pairs = part[np.isfinite(part[lab_col]) & np.isfinite(part['LINE_Gloss'])]
+        values = pairs.groupby(batch_col, as_index=False).agg(LAB=(lab_col,'mean'),LINE=('LINE_Gloss','mean'))
+        audit = batches.merge(values,on=batch_col,how='left')
+        audit['Period'] = np.where(audit.Batch_Date < entry.Control_Date,'Before','After')
+        after = audit.index[audit.Period.eq('After')]
+        if len(after): audit.loc[after[0],'Period'] = 'Excluded start batch'
+        lcl,ucl = getattr(entry,source+'_LCL'),getattr(entry,source+'_UCL')
+        valid = audit[['LAB','LINE']].notna().all(axis=1)
+        ooc = (audit[source] < lcl-1e-9) | (audit[source] > ucl+1e-9)
+        audit['Result'] = np.select([audit.Period.eq('Excluded start batch'),~valid,ooc],['Excluded','Missing pair','OOC'],default='In control')
+        audit['Color_code']=entry.Color_code; audit['LCL']=lcl; audit['UCL']=ucl
+        row={'Color_code':entry.Color_code,'Control_Date':entry.Control_Date.date(),'LCL':lcl,'UCL':ucl}
+        for period in ['Before','After']:
+            mask = audit.Period.eq(period) & valid
+            n=int(mask.sum()); k=int((mask & ooc).sum())
+            row.update({period+' N':n,period+' OOC':k,period+' OOC (%)':100*k/n if n else np.nan})
+        row['Change (pp)']=row['After OOC (%)']-row['Before OOC (%)']
+        row['KPI']='No Data' if not row['After N'] else ('Achieved' if row['After OOC (%)']<=target else 'Not Achieved')
+        rows.append(row); audits.append(audit)
+    return pd.DataFrame(rows), pd.concat(audits,ignore_index=True) if audits else pd.DataFrame()
+
+
+def show_registry_kpi(frame, lab_raw, registry, batch_col, paint_col, date_col, lab_col):
+    if batch_col != 'TOPPAINT_BATCH_NO':
+        st.warning('Actual paint batch numbers required for automatic KPI.'); return
+    dates = {}
+    if {'製造批號','檢驗日期'}.issubset(lab_raw.columns):
+        d=lab_raw[['製造批號','檢驗日期']].dropna().copy()
+        d['製造批號']=d['製造批號'].astype(str).str.strip()
+        d['檢驗日期']=pd.to_datetime(d['檢驗日期'],errors='coerce')
+        dates=d.groupby('製造批號')['檢驗日期'].min().to_dict()
+    a,b=st.columns(2)
+    source=a.radio('KPI source',['LINE','LAB'],horizontal=True,key='registry_source')
+    target=b.number_input('OOC target (%)',0.,100.,5.,0.5,key='registry_target')
+    summary,audit=registry_kpi(frame,dates,registry,source,target,batch_col,paint_col,date_col,lab_col)
+    n=len(summary); achieved=int(summary.KPI.eq('Achieved').sum()); evaluated=int(summary['After N'].gt(0).sum())
+    a,b,c,d=st.columns(4)
+    a.metric('Registered codes',n); b.metric('Achieved',achieved); c.metric('Not achieved',evaluated-achieved); d.metric('No data',n-evaluated)
+    st.metric('KPI achievement among evaluated codes',f'{100*achieved/evaluated:.2f}%' if evaluated else 'N/A')
+    # Only comparable codes contribute to before/after aggregate.
+    comparable=summary[(summary['Before N']>0)&(summary['After N']>0)]
+    st.caption(f'Comparison: {len(comparable)} codes with valid data in both periods; same registered limits in both periods. First eligible batch excluded. Batch inspection date, fallback first production date.')
+    if not comparable.empty:
+        rates=[100*comparable[p+' OOC'].sum()/comparable[p+' N'].sum() for p in ['Before','After']]
+        fig,ax=plt.subplots(figsize=(8,4)); bars=ax.bar(['Before','After'],rates,color=['#64748b','#0070c0'],width=.45)
+        ax.bar_label(bars,fmt='%.2f%%',padding=3); ax.axhline(target,color='red',linestyle='--',label='KPI target'); ax.set_ylim(0,110); ax.set_ylabel('OOC rate (%)'); ax.legend(); fig.tight_layout(); st.pyplot(fig); plt.close(fig)
+        st.metric('Weighted OOC change',f'{rates[1]-rates[0]:+.2f} pp')
+    st.dataframe(summary.style.format(precision=2,na_rep='—'),hide_index=True,use_container_width=True)
+    st.caption('Small samples (<10 batches) require cautious interpretation. OOC is not a customer defect rate.')
+    st.download_button('Download overall KPI CSV',summary.to_csv(index=False).encode('utf-8-sig'),'Gloss_Overall_KPI.csv','text/csv')
+    st.download_button('Download overall batch audit CSV',audit.to_csv(index=False).encode('utf-8-sig'),'Gloss_Overall_Audit.csv','text/csv')
+    report=docx.Document(); report.add_heading('光澤整體管制成效 KPI',0); report.add_paragraph(f'{source} | OOC target ≤ {target:.2f}% | Achieved {achieved}/{evaluated} | No data {n-evaluated}')
+    report.add_paragraph('Same registered limits for both periods. First eligible batch excluded.')
+    cols=['Color_code','Control_Date','Before N','Before OOC (%)','After N','After OOC (%)','KPI']
+    table=report.add_table(rows=1,cols=len(cols)); table.style='Table Grid'
+    for cell,col in zip(table.rows[0].cells,cols): cell.text=col
+    for _,r in summary.iterrows():
+        for cell,col in zip(table.add_row().cells,cols):
+            v=r[col]; cell.text='—' if pd.isna(v) else f'{v:.2f}' if isinstance(v,(float,np.floating)) else str(v)
+    buf=io.BytesIO(); report.save(buf); st.download_button('Download overall Word report',buf.getvalue(),'Gloss_Overall_KPI.docx','application/vnd.openxmlformats-officedocument.wordprocessingml.document')
+
 if not df_raw.empty:
     # ---------------------------------------------------------
     # DATA PREPARATION & MAPPING
@@ -129,6 +226,8 @@ if not df_raw.empty:
         if batch_col not in df_raw.columns:
             batch_col = "訂單號碼"
 
+        if batch_col not in df_raw.columns:
+            st.error("Missing paint batch and order number columns."); st.stop()
         # 1. Drop true NaNs in critical columns first
         df = df_raw.dropna(subset=[coil_col, date_col, batch_col]).copy()
         
@@ -161,7 +260,13 @@ if not df_raw.empty:
         app_mode = st.sidebar.radio("👁️ Select View Mode:", ["📈 Control Charts (OOC)", "📊 Distribution & Bias Analysis", "🎯 Task 3 - LAB Input Limit Optimization", "🎯 Task 4 - KPI Achievement Report"])
         st.sidebar.markdown("---")
 
+        if app_mode == "🎯 Task 4 - KPI Achievement Report" and not control_registry.empty:
+            scope = st.radio("KPI scope", ["Overall KPI", "Individual KPI"], horizontal=True)
+            if scope == "Overall KPI":
+                show_registry_kpi(df, df_lab_raw, control_registry, batch_col, paint_code_col, date_col, lab_gloss_col)
+                st.stop()
         paint_codes = sorted(df[paint_code_col].dropna().unique())
+        if not paint_codes: st.warning("No valid paint codes."); st.stop()
         selected_paint = st.sidebar.selectbox("Select Topcoat Code", paint_codes)
         
         df_filtered = df[df[paint_code_col] == selected_paint].copy()
@@ -188,11 +293,17 @@ if not df_raw.empty:
             # OPTIONAL PHASE II ENABLE/DISABLE
             # ---------------------------------------------------------
             st.sidebar.markdown("### ⏱️ Control Implementation")
-            enable_phase2 = st.sidebar.checkbox("Enable Phase II (New Control Limits)", value=False)
+            registered = control_registry[control_registry.Color_code.eq(str(selected_paint).strip().upper())]
+            auto_control = not registered.empty
+            if auto_control:
+                registered_row = registered.iloc[0]
+                st.sidebar.success("Registered Gloss control / 已管制")
+            enable_phase2 = True if auto_control else st.sidebar.checkbox("Enable Phase II (New Control Limits)", value=False, key=f"phase2_{selected_paint}")
             
             if enable_phase2:
                 default_date = df_filtered['Batch_Input_Date'].iloc[len(df_filtered)//2].date()
-                selected_date = st.sidebar.date_input("Cutoff Date (Phase II)", value=default_date)
+                selected_date = registered_row.Control_Date.date() if auto_control else st.sidebar.date_input("Cutoff Date (Phase II)", value=default_date, key=f"cutoff_{selected_paint}")
+                if auto_control: st.sidebar.caption(f"Registered cutoff: {selected_date}")
                 cutoff_date = pd.to_datetime(selected_date)
                 
                 df_filtered['Is_Phase_II'] = df_filtered['Batch_Input_Date'] >= cutoff_date
@@ -231,8 +342,8 @@ if not df_raw.empty:
                 
                 if enable_phase2:
                     l_a1, l_a2 = st.columns(2)
-                    lab_after_lcl = l_a1.number_input("LAB LCL (Phase II)", value=float(default_lab_mean - 4), step=1.0)
-                    lab_after_ucl = l_a2.number_input("LAB UCL (Phase II)", value=float(default_lab_mean + 4), step=1.0)
+                    lab_after_lcl = float(registered_row["LAB_LCL"]) if auto_control else l_a1.number_input("LAB LCL (Phase II)", value=float(default_lab_mean - 4), step=1.0)
+                    lab_after_ucl = float(registered_row["LAB_UCL"]) if auto_control else l_a2.number_input("LAB UCL (Phase II)", value=float(default_lab_mean + 4), step=1.0)
                 else:
                     lab_after_lcl = lab_before_lcl
                     lab_after_ucl = lab_before_ucl
@@ -244,12 +355,14 @@ if not df_raw.empty:
                 
                 if enable_phase2:
                     ln_a1, ln_a2 = st.columns(2)
-                    line_after_lcl = ln_a1.number_input("LINE LCL (Phase II)", value=float(default_line_mean - 4), step=1.0)
-                    line_after_ucl = ln_a2.number_input("LINE UCL (Phase II)", value=float(default_line_mean + 4), step=1.0)
+                    line_after_lcl = float(registered_row["LINE_LCL"]) if auto_control else ln_a1.number_input("LINE LCL (Phase II)", value=float(default_line_mean - 4), step=1.0)
+                    line_after_ucl = float(registered_row["LINE_UCL"]) if auto_control else ln_a2.number_input("LINE UCL (Phase II)", value=float(default_line_mean + 4), step=1.0)
                 else:
                     line_after_lcl = line_before_lcl
                     line_after_ucl = line_before_ucl
 
+            if auto_control:
+                st.sidebar.caption(f"Registered Phase II LAB: {lab_after_lcl:.2f}–{lab_after_ucl:.2f} GU | LINE: {line_after_lcl:.2f}–{line_after_ucl:.2f} GU")
             # =========================================================
             # VIEW 1: CONTROL CHARTS (OOC)
             # =========================================================
@@ -1871,6 +1984,10 @@ if not df_raw.empty:
 
             # TASK 4: KPI ACHIEVEMENT REPORT (independent of existing tasks)
             elif app_mode == "🎯 Task 4 - KPI Achievement Report":
+                if auto_control:
+                    st.subheader(f"🎯 Individual Gloss KPI — {selected_paint}")
+                    show_registry_kpi(df_filtered, df_lab_raw, registered, batch_col, paint_code_col, date_col, lab_gloss_col)
+                    st.stop()
                 st.subheader(f"🎯 Gloss KPI Achievement Report — {selected_paint}")
                 st.caption("管制成效評估 | Đánh giá hiệu quả kiểm soát")
                 if not enable_phase2:
