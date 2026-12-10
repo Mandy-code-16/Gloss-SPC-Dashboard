@@ -202,21 +202,18 @@ def show_registry_kpi(frame, lab_raw, registry, batch_col, paint_col, date_col, 
         for row in frame.itertuples(index=False,name=None):
             for cell,v in zip(table.add_row().cells,row):
                 cell.text='—' if pd.isna(v) else f'{v:.2f}' if isinstance(v,(float,np.floating)) else str(v)
-    summaries={}; audits={}; overview=[]; traces=[]
+    summaries={}; audits={}; traces=[]
     for panel,source in zip(st.columns(2),['LAB','LINE']):
         summary,audit=registry_kpi(frame,dates,registry,source,target,batch_col,paint_col,date_col,lab_col)
         summaries[source]=summary; audits[source]=audit
-        n=int(summary['After N'].sum()); k=int(summary['After OOC'].sum())
         evaluated=int(summary['After N'].gt(0).sum()); achieved=int(summary.KPI.eq('Achieved').sum())
-        rate=100*k/n if n else np.nan; achievement=100*achieved/evaluated if evaluated else np.nan
-        overview.append({'Source':source,'Valid batches':n,'OOC batches':k,'OOC rate (%)':rate,'KPI':'No Data' if not n else 'Achieved' if rate<=target else 'Not Achieved'})
+        achievement=100*achieved/evaluated if evaluated else np.nan
         with panel:
             st.subheader(f'{source} KPI'); c1,c2,c3=st.columns(3)
             c1.metric('Achieved',achieved); c2.metric('Not achieved',evaluated-achieved); c3.metric('No data',len(summary)-evaluated)
             st.metric('Achievement among evaluated codes',f'{achievement:.2f}%' if evaluated else 'N/A')
         report.add_heading(f'{source} KPI',level=1)
         report.add_paragraph(f'Achieved {achieved}/{evaluated} evaluated codes | Not achieved {evaluated-achieved} | No data {len(summary)-evaluated}')
-        report.add_paragraph(f'Post-control OOC: {rate:.2f}% ({k}/{n})' if n else 'No valid post-control data.')
         cols=['Color_code','Control_Date','Before N','After N','After OOC','After OOC (%)','KPI']
         add_table(summary[cols].rename(columns={'Color_code':'Paint code','Control_Date':'Control date','Before N':'Historical batches','After N':'Valid batches after','After OOC':'OOC batches after','After OOC (%)':'OOC after (%)'}))
         a=audit.loc[audit.Result.eq('OOC')].copy(); a['Source']=source; a['Gloss (GU)']=a[source]
@@ -224,7 +221,6 @@ def show_registry_kpi(frame, lab_raw, registry, batch_col, paint_col, date_col, 
         a['Outside limit (GU)']=np.where(a[source]<a.LCL,a.LCL-a[source],a[source]-a.UCL)
         a['Control date']=a.Color_code.map(summary.set_index('Color_code').Control_Date)
         traces.append(a[['Color_code',batch_col,'Batch_Date','First_Production_Date','Control date','Source','Gloss (GU)','LCL','UCL','Breach','Outside limit (GU)']])
-    calc=pd.DataFrame(overview)
     st.markdown('#### Post-control OOC rate by paint code — LAB & LINE')
     from matplotlib.ticker import PercentFormatter, MaxNLocator
     from matplotlib.lines import Line2D
@@ -265,10 +261,6 @@ def show_registry_kpi(frame, lab_raw, registry, batch_col, paint_col, date_col, 
         ax.legend(handles=handles,loc='lower center',bbox_to_anchor=(.5,1.01),ncol=3,frameon=False)
         fig.tight_layout(); st.pyplot(fig)
         img=io.BytesIO(); fig.savefig(img,format='png',dpi=300,bbox_inches='tight'); img.seek(0); report.add_picture(img,width=Inches(6)); plt.close(fig)
-    note='Labels: OOC rate (OOC batches / valid post-control batches). No Data means no valid post-control batch; it is not 0%.'
-    st.caption(note); report.add_paragraph(note)
-    st.markdown('#### Overall post-control KPI summary')
-    st.dataframe(calc.style.format(precision=2,na_rep='—'),hide_index=True,use_container_width=True); add_table(calc)
     wide=summaries['LAB'][['Color_code','Control_Date','Before N','After N']].copy()
     for source in ['LAB','LINE']:
         cols=['After OOC','After OOC (%)','KPI']
@@ -278,7 +270,7 @@ def show_registry_kpi(frame, lab_raw, registry, batch_col, paint_col, date_col, 
     trace=pd.concat(traces,ignore_index=True).rename(columns={'Color_code':'Paint code',batch_col:'Batch number','Batch_Date':'Batch date','First_Production_Date':'First production date'})
     st.markdown('#### Post-control OOC batch traceability'); report.add_heading('Post-control OOC batch traceability',level=1)
     if trace.empty:
-        msg='No OOC batches among evaluated post-control data.' if calc['Valid batches'].gt(0).any() else 'No valid post-control data to evaluate.'
+        msg='No OOC batches among evaluated post-control data.' if any(s['After N'].gt(0).any() for s in summaries.values()) else 'No valid post-control data to evaluate.'
         st.info(msg); report.add_paragraph(msg)
     else:
         st.dataframe(trace.style.format({c:lambda x:format(x,'.17g') for c in ['Gloss (GU)','LCL','UCL','Outside limit (GU)']},na_rep='—'),hide_index=True,use_container_width=True)
