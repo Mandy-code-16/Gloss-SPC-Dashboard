@@ -798,38 +798,67 @@ if not df_raw.empty:
                     ax_d.set_ylim(0, y_max_current * 1.3)
                     y_max = y_max_current 
                     
-                    # 3. Draw Mean Lines & Non-overlapping Labels
-                    # Fixed vertical rows in axes coordinates prevent labels from covering each other.
+                    # 3. Draw Mean Lines & Smart Non-overlapping Labels
                     ax_d.axvline(lab_mu, color='tab:blue', linestyle='--', lw=1.5)
+                    ax_d.axvline(line_mu, color='tab:orange', linestyle='--', lw=1.5)
+
                     props_lab = dict(boxstyle='round,pad=0.35', facecolor='tab:blue', alpha=0.92, edgecolor='none')
+                    props_line = dict(boxstyle='round,pad=0.35', facecolor='tab:orange', alpha=0.92, edgecolor='none')
+
+                    # If the two means are too close on the x-axis, separate the labels
+                    # into different rows and shift them slightly left/right.
+                    x_min, x_max = ax_d.get_xlim()
+                    x_span = max(x_max - x_min, 1e-6)
+                    mean_gap = abs(line_mu - lab_mu)
+                    close_threshold = x_span * 0.07
+
+                    if mean_gap < close_threshold:
+                        x_shift = x_span * 0.045
+                        lab_label_x = max(x_min + x_span * 0.03, lab_mu - x_shift)
+                        line_label_x = min(x_max - x_span * 0.03, line_mu + x_shift)
+                        lab_label_y = 0.77
+                        line_label_y = 0.69
+                        lab_arrow = dict(arrowstyle='-', color='tab:blue', lw=1.0, alpha=0.8)
+                        line_arrow = dict(arrowstyle='-', color='tab:orange', lw=1.0, alpha=0.8)
+                    else:
+                        lab_label_x = lab_mu
+                        line_label_x = line_mu
+                        lab_label_y = 0.78
+                        line_label_y = 0.78
+                        lab_arrow = None
+                        line_arrow = None
+
                     ax_d.annotate(
                         f"Lab\nμ: {lab_mu:.1f} | σ: {lab_sigma:.2f}",
-                        xy=(lab_mu, 0.78),
+                        xy=(lab_mu, 0.76),
                         xycoords=('data', 'axes fraction'),
+                        xytext=(lab_label_x, lab_label_y),
+                        textcoords=('data', 'axes fraction'),
                         color='white',
                         ha='center',
                         va='top',
                         bbox=props_lab,
                         fontweight='bold',
                         fontsize=8.5,
+                        arrowprops=lab_arrow,
                         zorder=20
                     )
 
-                    ax_d.axvline(line_mu, color='tab:orange', linestyle='--', lw=1.5)
-                    props_line = dict(boxstyle='round,pad=0.35', facecolor='tab:orange', alpha=0.92, edgecolor='none')
                     ax_d.annotate(
                         f"Line\nμ: {line_mu:.1f} | σ: {line_sigma:.2f}",
-                        xy=(line_mu, 0.78),
+                        xy=(line_mu, 0.76),
                         xycoords=('data', 'axes fraction'),
+                        xytext=(line_label_x, line_label_y),
+                        textcoords=('data', 'axes fraction'),
                         color='white',
                         ha='center',
                         va='top',
                         bbox=props_line,
                         fontweight='bold',
                         fontsize=8.5,
+                        arrowprops=line_arrow,
                         zorder=20
                     )
-
                     # 4. Draw Specification Limits & Non-overlapping Labels
                     props_lab_lsl = dict(boxstyle='round,pad=0.28', facecolor='red', alpha=0.92, edgecolor='none')
                     props_line_lsl = dict(boxstyle='round,pad=0.28', facecolor='forestgreen', alpha=0.92, edgecolor='none')
